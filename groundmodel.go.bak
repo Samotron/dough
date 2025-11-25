@@ -1,0 +1,448 @@
+package dough
+
+import (
+	"cmp"
+	"math"
+	"slices"
+)
+
+type GroundModel struct {
+	Reference        string
+	GroundwaterLevel float64
+	Layers           []SoilLayer
+	Materials        []SoilParams
+	RigidBase        float64
+}
+
+func (g GroundModel) getMaxLevel() float64 {
+	var max float64
+	for _, x := range g.Layers {
+		if x.TopLevel > max {
+			max = x.TopLevel
+		}
+	}
+	return max
+}
+
+func (g *GroundModel) sortLayers() {
+	slices.SortFunc(g.Layers, func(a, b SoilLayer) int {
+		return cmp.Compare(b.TopLevel, a.TopLevel)
+	})
+}
+
+// GetLayerAtLevel returns the soil layer at the given level.
+// Layers are assumed to be sorted with highest TopLevel first.
+// Returns nil if no layer is found at the given level.
+func (g GroundModel) GetLayerAtLevel(level float64) *SoilLayer {
+	for i := range g.Layers {
+		// Check if level is at or below this layer's top
+		if level <= g.Layers[i].TopLevel {
+			// Check if this is the last layer or if level is above the next layer's top
+			if i == len(g.Layers)-1 || level > g.Layers[i+1].TopLevel {
+				return &g.Layers[i]
+			}
+		}
+	}
+	return nil
+}
+
+// GetSoilParams returns the soil parameters for the given soil reference.
+// Returns nil if no matching soil parameters are found.
+func (g GroundModel) GetSoilParams(reference string) *SoilParams {
+	for i := range g.Materials {
+		if g.Materials[i].Reference == reference {
+			return &g.Materials[i]
+		}
+	}
+	return nil
+}
+
+// GetSoilParamsAtLevel returns the soil parameters at the given level.
+// This combines GetLayerAtLevel and GetSoilParams.
+// Returns nil if no layer is found at the level or if the layer's soil parameters don't exist.
+func (g GroundModel) GetSoilParamsAtLevel(level float64) *SoilParams {
+	layer := g.GetLayerAtLevel(level)
+	if layer == nil {
+		return nil
+	}
+	return g.GetSoilParams(layer.Reference)
+}
+
+func (g GroundModel) GetPWPAtLevel(level float64) float64 {
+	if level > g.GroundwaterLevel {
+		return 0.0
+	}
+	depth := math.Abs(level - g.GroundwaterLevel)
+	return depth * 10.0
+}
+
+// GetTotalStressAtLevel calculates the total vertical stress at a given level
+// by integrating the unit weight of soil layers from the surface down to the level.
+// Returns 0 if the level is above the ground surface or if calculation fails.
+func (g GroundModel) GetTotalStressAtLevel(level float64) float64 {
+	groundSurface := g.getMaxLevel()
+
+	// If level is above ground surface, return 0
+	if level > groundSurface {
+		return 0.0
+	}
+
+	totalStress := 0.0
+	currentLevel := groundSurface
+
+	// Iterate through layers from top to bottom
+	for i := 0; i < len(g.Layers); i++ {
+		layer := &g.Layers[i]
+
+		// Get the soil parameters for this layer
+		soilParams := g.GetSoilParams(layer.Reference)
+		if soilParams == nil {
+			continue // Skip if soil parameters not found
+		}
+
+		// Determine the bottom of the current calculation segment
+		var bottomLevel float64
+		if i < len(g.Layers)-1 {
+			bottomLevel = g.Layers[i+1].TopLevel
+		} else {
+			// Last layer extends to rigid base
+			bottomLevel = g.RigidBase
+		}
+
+		// If target level is in this layer
+		if level <= currentLevel && level >= bottomLevel {
+			// Calculate stress from currentLevel to target level
+			thickness := currentLevel - level
+			totalStress += thickness * soilParams.UnitWeight
+			break
+		}
+
+		// If target level is below this layer
+		if level < bottomLevel {
+			// Calculate stress for entire layer thickness
+			thickness := currentLevel - bottomLevel
+			totalStress += thickness * soilParams.UnitWeight
+			currentLevel = bottomLevel
+		}
+	}
+
+	return totalStress
+}
+
+// GetEffectiveStressAtLevel calculates the effective vertical stress at a given level
+// using the formula: σ' = σ - u (effective stress = total stress - pore water pressure)
+func (g GroundModel) GetEffectiveStressAtLevel(level float64) float64 {
+	totalStress := g.GetTotalStressAtLevel(level)
+	pwp := g.GetPWPAtLevel(level)
+	return totalStress - pwp
+}
+
+// ActiveEarthPressureAtDepth calculates the active lateral earth pressure at a given depth below surface
+// using Rankine theory: σ'h = Ka * σ'v - 2c'√Ka
+// Returns the effective horizontal stress
+func (g GroundModel) ActiveEarthPressureAtDepth(depth float64) float64 {
+	level := g.getMaxLevel() - depth
+	return g.ActiveEarthPressureAtLevel(level)
+}
+
+// ActiveEarthPressureAtLevel calculates the active lateral earth pressure at a given level
+// using Rankine theory: σ'h = Ka * σ'v - 2c'√Ka
+// Returns the effective horizontal stress
+func (g GroundModel) ActiveEarthPressureAtLevel(level float64) float64 {
+	soilParams := g.GetSoilParamsAtLevel(level)
+	if soilParams == nil {
+		return 0.0
+	}
+
+	effectiveVerticalStress := g.GetEffectiveStressAtLevel(level)
+	Ka := soilParams.KActive()
+
+	// Rankine active pressure: σ'h = Ka * σ'v - 2c'√Ka
+	activeStress := Ka*effectiveVerticalStress - 2*soilParams.CPrime*math.Sqrt(Ka)
+
+	// Active pressure cannot be negative (tension cutoff)
+	if activeStress < 0 {
+		return 0.0
+	}
+
+	return activeStress
+}
+
+// PassiveEarthPressureAtLevel calculates the passive lateral earth pressure at a given level
+// using Rankine theory: σ'h = Kp * σ'v + 2c'√Kp
+// Returns the effective horizontal stress
+func (g GroundModel) PassiveEarthPressureAtLevel(level float64) float64 {
+	soilParams := g.GetSoilParamsAtLevel(level)
+	if soilParams == nil {
+		return 0.0
+	}
+
+	effectiveVerticalStress := g.GetEffectiveStressAtLevel(level)
+	Kp := soilParams.KPassive()
+
+	// Rankine passive pressure: σ'h = Kp * σ'v + 2c'√Kp
+	passiveStress := Kp*effectiveVerticalStress + 2*soilParams.CPrime*math.Sqrt(Kp)
+
+	return passiveStress
+}
+
+// AtRestEarthPressureAtLevel calculates the at-rest lateral earth pressure at a given level
+// using K0 theory: σ'h = K0 * σ'v
+// Returns the effective horizontal stress
+func (g GroundModel) AtRestEarthPressureAtLevel(level float64) float64 {
+	soilParams := g.GetSoilParamsAtLevel(level)
+	if soilParams == nil {
+		return 0.0
+	}
+
+	effectiveVerticalStress := g.GetEffectiveStressAtLevel(level)
+	K0 := soilParams.K0()
+
+	// At-rest pressure: σ'h = K0 * σ'v
+	return K0 * effectiveVerticalStress
+}
+
+// TotalActiveEarthPressureAtLevel returns total (not effective) active lateral pressure
+// Adds pore water pressure to effective active pressure
+func (g GroundModel) TotalActiveEarthPressureAtLevel(level float64) float64 {
+	effectiveActivePressure := g.ActiveEarthPressureAtLevel(level)
+	pwp := g.GetPWPAtLevel(level)
+	return effectiveActivePressure + pwp
+}
+
+// TotalPassiveEarthPressureAtLevel returns total (not effective) passive lateral pressure
+// Adds pore water pressure to effective passive pressure
+func (g GroundModel) TotalPassiveEarthPressureAtLevel(level float64) float64 {
+	effectivePassivePressure := g.PassiveEarthPressureAtLevel(level)
+	pwp := g.GetPWPAtLevel(level)
+	return effectivePassivePressure + pwp
+}
+
+// TotalAtRestEarthPressureAtLevel returns total (not effective) at-rest lateral pressure
+// Adds pore water pressure to effective at-rest pressure
+func (g GroundModel) TotalAtRestEarthPressureAtLevel(level float64) float64 {
+	effectiveAtRestPressure := g.AtRestEarthPressureAtLevel(level)
+	pwp := g.GetPWPAtLevel(level)
+	return effectiveAtRestPressure + pwp
+}
+
+// EarthPressureResultant represents the resultant force and moment from earth pressure
+type EarthPressureResultant struct {
+	Force             float64 // Total horizontal force per unit width (kN/m or lb/ft)
+	MomentAboutBase   float64 // Moment about the base level (kN·m/m or lb·ft/ft)
+	CentroidAboveBase float64 // Height of resultant force above base level
+	PressureAtTop     float64 // Pressure at top level
+	PressureAtBase    float64 // Pressure at base level
+}
+
+// GetActiveEarthPressure calculates the resultant active earth pressure force and moment
+// over a depth range from topLevel to baseLevel using numerical integration.
+// divisions: number of integration points (more = more accurate, recommended: 50-100)
+func (g GroundModel) GetActiveEarthPressure(topLevel, baseLevel float64, divisions int) EarthPressureResultant {
+	return g.integrateEarthPressure(topLevel, baseLevel, divisions, "active")
+}
+
+// GetPassiveEarthPressure calculates the resultant passive earth pressure force and moment
+// over a depth range from topLevel to baseLevel using numerical integration.
+// divisions: number of integration points (more = more accurate, recommended: 50-100)
+func (g GroundModel) GetPassiveEarthPressure(topLevel, baseLevel float64, divisions int) EarthPressureResultant {
+	return g.integrateEarthPressure(topLevel, baseLevel, divisions, "passive")
+}
+
+// GetAtRestEarthPressure calculates the resultant at-rest earth pressure force and moment
+// over a depth range from topLevel to baseLevel using numerical integration.
+// divisions: number of integration points (more = more accurate, recommended: 50-100)
+func (g GroundModel) GetAtRestEarthPressure(topLevel, baseLevel float64, divisions int) EarthPressureResultant {
+	return g.integrateEarthPressure(topLevel, baseLevel, divisions, "atrest")
+}
+
+	effectiveVerticalStress := g.GetEffectiveStressAtLevel(level)
+	Kp := soilParams.KPassive()
+
+	// Rankine passive pressure: σ'h = Kp * σ'v + 2c'√Kp
+	passiveStress := Kp*effectiveVerticalStress + 2*soilParams.CPrime*math.Sqrt(Kp)
+
+	return passiveStress
+}
+
+// GetAtRestEarthPressureAtLevel calculates the at-rest lateral earth pressure at a given level
+// using K0 theory: σ'h = K0 * σ'v
+// Returns the effective horizontal stress
+func (g GroundModel) GetAtRestEarthPressureAtLevel(level float64) float64 {
+	soilParams := g.GetSoilParamsAtLevel(level)
+	if soilParams == nil {
+		return 0.0
+	}
+
+	effectiveVerticalStress := g.GetEffectiveStressAtLevel(level)
+	K0 := soilParams.K0()
+
+	// At-rest pressure: σ'h = K0 * σ'v
+	return K0 * effectiveVerticalStress
+}
+
+// GetTotalActiveEarthPressureAtLevel returns total (not effective) active lateral pressure
+// Adds pore water pressure to effective active pressure
+func (g GroundModel) GetTotalActiveEarthPressureAtLevel(level float64) float64 {
+	effectiveActivePressure := g.GetActiveEarthPressureAtLevel(level)
+	pwp := g.GetPWPAtLevel(level)
+	return effectiveActivePressure + pwp
+}
+
+// GetTotalPassiveEarthPressureAtLevel returns total (not effective) passive lateral pressure
+// Adds pore water pressure to effective passive pressure
+func (g GroundModel) GetTotalPassiveEarthPressureAtLevel(level float64) float64 {
+	effectivePassivePressure := g.GetPassiveEarthPressureAtLevel(level)
+	pwp := g.GetPWPAtLevel(level)
+	return effectivePassivePressure + pwp
+}
+
+// GetTotalAtRestEarthPressureAtLevel returns total (not effective) at-rest lateral pressure
+// Adds pore water pressure to effective at-rest pressure
+func (g GroundModel) GetTotalAtRestEarthPressureAtLevel(level float64) float64 {
+	effectiveAtRestPressure := g.GetAtRestEarthPressureAtLevel(level)
+	pwp := g.GetPWPAtLevel(level)
+	return effectiveAtRestPressure + pwp
+}
+
+// EarthPressureResultant represents the resultant force and moment from earth pressure
+type EarthPressureResultant struct {
+	Force             float64 // Total horizontal force per unit width (kN/m or lb/ft)
+	MomentAboutBase   float64 // Moment about the base level (kN·m/m or lb·ft/ft)
+	CentroidAboveBase float64 // Height of resultant force above base level
+	PressureAtTop     float64 // Pressure at top level
+	PressureAtBase    float64 // Pressure at base level
+}
+
+// IntegrateActiveEarthPressure calculates the resultant active earth pressure force and moment
+// over a depth range from topLevel to baseLevel using numerical integration.
+// divisions: number of integration points (more = more accurate, recommended: 50-100)
+func (g GroundModel) IntegrateActiveEarthPressure(topLevel, baseLevel float64, divisions int) EarthPressureResultant {
+	return g.integrateEarthPressure(topLevel, baseLevel, divisions, "active")
+}
+
+// IntegratePassiveEarthPressure calculates the resultant passive earth pressure force and moment
+// over a depth range from topLevel to baseLevel using numerical integration.
+// divisions: number of integration points (more = more accurate, recommended: 50-100)
+func (g GroundModel) IntegratePassiveEarthPressure(topLevel, baseLevel float64, divisions int) EarthPressureResultant {
+	return g.integrateEarthPressure(topLevel, baseLevel, divisions, "passive")
+}
+
+// IntegrateAtRestEarthPressure calculates the resultant at-rest earth pressure force and moment
+// over a depth range from topLevel to baseLevel using numerical integration.
+// divisions: number of integration points (more = more accurate, recommended: 50-100)
+func (g GroundModel) IntegrateAtRestEarthPressure(topLevel, baseLevel float64, divisions int) EarthPressureResultant {
+	return g.integrateEarthPressure(topLevel, baseLevel, divisions, "atrest")
+}
+
+// integrateEarthPressure performs the numerical integration using the trapezoidal rule
+func (g GroundModel) integrateEarthPressure(topLevel, baseLevel float64, divisions int, pressureType string) EarthPressureResultant {
+	if divisions < 2 {
+		divisions = 2
+	}
+
+	height := topLevel - baseLevel
+	if height <= 0 {
+		return EarthPressureResultant{}
+	}
+
+	dz := height / float64(divisions-1)
+
+	var totalForce float64
+	var totalMoment float64
+
+	// Trapezoidal rule integration
+	for i := 0; i < divisions; i++ {
+		z := baseLevel + float64(i)*dz
+
+		var pressure float64
+		switch pressureType {
+		case "active":
+			pressure = g.TotalActiveEarthPressureAtLevel(z)
+		case "passive":
+			pressure = g.TotalPassiveEarthPressureAtLevel(z)
+		case "atrest":
+			pressure = g.TotalAtRestEarthPressureAtLevel(z)
+		}
+
+		// Lever arm from base
+		leverArm := z - baseLevel
+
+		// Trapezoidal rule weights
+		weight := 1.0
+		if i == 0 || i == divisions-1 {
+			weight = 0.5
+		}
+
+		totalForce += pressure * weight * dz
+		totalMoment += pressure * leverArm * weight * dz
+	}
+
+	// Calculate centroid height above base
+	var centroidAboveBase float64
+	if totalForce > 0 {
+		centroidAboveBase = totalMoment / totalForce
+	}
+
+	// Get pressures at top and base
+	var pressureAtTop, pressureAtBase float64
+	switch pressureType {
+	case "active":
+		pressureAtTop = g.TotalActiveEarthPressureAtLevel(topLevel)
+		pressureAtBase = g.TotalActiveEarthPressureAtLevel(baseLevel)
+	case "passive":
+		pressureAtTop = g.TotalPassiveEarthPressureAtLevel(topLevel)
+		pressureAtBase = g.TotalPassiveEarthPressureAtLevel(baseLevel)
+	case "atrest":
+		pressureAtTop = g.TotalAtRestEarthPressureAtLevel(topLevel)
+		pressureAtBase = g.TotalAtRestEarthPressureAtLevel(baseLevel)
+	}
+
+	return EarthPressureResultant{
+		Force:             totalForce,
+		MomentAboutBase:   totalMoment,
+		CentroidAboveBase: centroidAboveBase,
+		PressureAtTop:     pressureAtTop,
+		PressureAtBase:    pressureAtBase,
+	}
+}
+
+// GetActiveEarthPressureResultantWithSurcharge calculates active earth pressure with a uniform surcharge load
+// surcharge: uniform surcharge pressure at the surface (kN/m² or psf)
+func (g GroundModel) GetActiveEarthPressureResultantWithSurcharge(topLevel, baseLevel float64, divisions int, surcharge float64) EarthPressureResultant {
+	// For surcharge, add equivalent height of soil at each level
+	// This is a simplified approach - create a modified function
+	result := g.IntegrateActiveEarthPressure(topLevel, baseLevel, divisions)
+
+	// Additional force from surcharge
+	height := topLevel - baseLevel
+
+	// Get average Ka over the depth
+	soilParamsTop := g.GetSoilParamsAtLevel(topLevel)
+	soilParamsBase := g.GetSoilParamsAtLevel(baseLevel)
+
+	avgKa := 0.5
+	if soilParamsTop != nil && soilParamsBase != nil {
+		avgKa = (soilParamsTop.KActive() + soilParamsBase.KActive()) / 2.0
+	} else if soilParamsTop != nil {
+		avgKa = soilParamsTop.KActive()
+	} else if soilParamsBase != nil {
+		avgKa = soilParamsBase.KActive()
+	}
+
+	// Surcharge creates uniform lateral pressure = Ka * q
+	surchargeForce := avgKa * surcharge * height
+	surchargeMoment := surchargeForce * (height / 2.0)
+
+	// Combine with existing earth pressure
+	totalForce := result.Force + surchargeForce
+	totalMoment := result.MomentAboutBase + surchargeMoment
+
+	return EarthPressureResultant{
+		Force:             totalForce,
+		MomentAboutBase:   totalMoment,
+		CentroidAboveBase: totalMoment / totalForce,
+		PressureAtTop:     result.PressureAtTop + avgKa*surcharge,
+		PressureAtBase:    result.PressureAtBase + avgKa*surcharge,
+	}
+}
